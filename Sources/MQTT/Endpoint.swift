@@ -6,6 +6,7 @@
 //
 
 import Network
+import Synchronization
 import Security
 import Foundation
 
@@ -280,13 +281,16 @@ extension TLSOptions{
             throw MQTTError.invalidCertData
         }
     }
-    /// A client certificate and private key from a PKCS#12 (`.p12`) archive.
+    /// A client certificate and private key: from a PKCS#12 (`.p12`) archive, or an identity
+    /// such as one found in the keychain.
     ///
-    /// Holds the archive rather than a `SecIdentity`, which is not `Sendable`;
-    /// the identity is imported again for each connection.
+    /// A PKCS#12 archive is held rather than a `SecIdentity`, and imported again for each connection.
     public struct Credential:Sendable{
-        private let data:Data
-        private let passwd:String
+        private enum Source:Sendable{
+            case pkcs12(data:Data,passwd:String)
+            case identity(IdentityBox)
+        }
+        private let source:Source
         /// Create from p12 filePath
         public static func create(from filePath:String,passwd:String)throws->Self{
             let data = try Data(contentsOf: URL(fileURLWithPath: filePath))
@@ -294,24 +298,45 @@ extension TLSOptions{
         }
         /// Create from p12 data. Throws `MQTTError.invalidCertData` if it can't be imported.
         public static func create(from data:Data,passwd:String)throws ->Self{
-            let credential = Credential(data: data, passwd: passwd)
+            let credential = Credential(source: .pkcs12(data: data, passwd: passwd))
             guard credential.identity != nil else {
                 throw MQTTError.invalidCertData
             }
             return credential
         }
-        var identity:sec_identity_t?{
-            let options = [kSecImportExportPassphrase as String: passwd]
-            var rawItems: CFArray?
-            guard SecPKCS12Import(data as CFData,options as CFDictionary,&rawItems) == errSecSuccess,
-                  let items = rawItems as? [[String:Any]],
-                  let item = items.first,
-                  let certs = item[kSecImportItemCertChain as String] as? [SecCertificate],
-                  let identity = item[kSecImportItemIdentity as String] else {
-                return nil
-            }
-            return sec_identity_create_with_certificates(identity as! SecIdentity, certs as CFArray)
+        /// Create from an identity, such as one found in the keychain
+        public static func create(identity:sending SecIdentity)->Self{
+            Credential(source: .identity(IdentityBox(identity)))
         }
+        var identity:sec_identity_t?{
+            switch source {
+            case .identity(let box):
+                return box.secIdentity
+            case .pkcs12(let data, let passwd):
+                // In memory only: otherwise macOS also adds the identity to the login keychain
+                let options: [String: Any] = [kSecImportExportPassphrase as String: passwd, kSecImportToMemoryOnly as String: true]
+                var rawItems: CFArray?
+                guard SecPKCS12Import(data as CFData,options as CFDictionary,&rawItems) == errSecSuccess,
+                      let items = rawItems as? [[String:Any]],
+                      let item = items.first,
+                      let certs = item[kSecImportItemCertChain as String] as? [SecCertificate],
+                      let identity = item[kSecImportItemIdentity as String] else {
+                    return nil
+                }
+                return sec_identity_create_with_certificates(identity as! SecIdentity, certs as CFArray)
+            }
+        }
+    }
+}
+
+/// Holds a `SecIdentity`, which isn't `Sendable`, so a `Credential` can be
+private final class IdentityBox:Sendable{
+    private let identity:Mutex<SecIdentity>
+    init(_ identity:sending SecIdentity){
+        self.identity = Mutex(identity)
+    }
+    var secIdentity:sec_identity_t?{
+        identity.withLock { sec_identity_create($0) }
     }
 }
 
